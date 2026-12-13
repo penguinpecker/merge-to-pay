@@ -1,0 +1,47 @@
+name: Notify Merge-to-Pay
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Request merge verification
+        env:
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          payload=$(jq -cn --arg pr "$REPOSITORY#$PR_NUMBER" '{pr: $pr}')
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          # retry=1 skips a cached NOT_MERGED from before the merge.
+          url='https://agent-production-8f9c2448.up.railway.app/api/agent?retry=1'
+          for attempt in 1 2 3; do
+            status=$(curl --silent --show-error --connect-timeout 10 --max-time 540 \
+              --header 'Content-Type: application/json' --data "$payload" \
+              --output "$response" --write-out '%{http_code}' "$url")
+            result=$(jq -ces '
+              if length == 1 and (.[0].decision | type == "string" and length > 0)
+                and (.[0].reason | type == "string" and length > 0)
+              then .[0] | {decision, reason}
+              else error("Invalid agent response") end
+            ' "$response")
+            printf '%s\n' "$result"
+            # Only retry an explicit refusal to start, never an ambiguous transport failure.
+            if [[ "$status" == 503 && "$attempt" -lt 3 ]] &&
+               jq -e '.decision == "ERROR" and .reason == "BUSY"' <<<"$result" >/dev/null; then
+              sleep "$((attempt * 5))"
+              continue
+            fi
+            [[ "$status" == 2?? ]]
+            jq -e '.decision == "PAY" or .decision == "ELIGIBLE" or
+              (.decision == "DECLINE" and .reason != "NOT_MERGED")' <<<"$result" >/dev/null
+            break
+          done
