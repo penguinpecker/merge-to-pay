@@ -1,0 +1,36 @@
+name: Notify Merge-to-Pay
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Request a decision for the merged PR
+        shell: python
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          import json
+          import os
+          import subprocess
+
+          pr = f"{os.environ['REPO']}#{int(os.environ['PR_NUMBER'])}"
+          result = subprocess.run(
+              ["curl", "--silent", "--show-error", "--fail",
+               "--connect-timeout", "10", "--max-time", "180",
+               "--json", json.dumps({"pr": pr}),
+               "https://agent-production-8f9c2448.up.railway.app/api/agent"],
+              check=True, capture_output=True, text=True,
+          )
+          reply = json.loads(result.stdout)
+          for field in ("decision", "reason"):
+              print(f"{field}: {json.dumps(reply[field], ensure_ascii=True)}")
+          if reply["decision"] == "ERROR":
+              raise SystemExit(1)
